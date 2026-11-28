@@ -1,0 +1,35 @@
+.env
+.env.local
+.env.*.local
+!.env.example
+node_modules/
+.next/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.tsbuildinfo
+test-results/
+playwright-report/
+*.log
+data/
+*.sqlite3
+.DS_Store
+
+# Editor dan pengaturan lokal
+.vscode/
+.idea/
+.claude/settings.local.json
+Thumbs.db
+
+# Bahan riset lokal yang tidak dipakai aplikasi saat runtime
+/guide prompt/
+/guide prompt v2/
+/hasil training/
+/smartbugs-curated-main/
+
+# Arsip dataset atau hasil unduhan
+*.zip
+*.7z
+*.rar
+*.tar.gz
