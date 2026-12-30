@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .errors import error
+from .source_check import is_scannable
 
 
 class Input(BaseModel):
@@ -106,6 +107,9 @@ class SourceInput(Input):
             raise ValueError("Input harus berupa teks Solidity UTF-8") from exc
         if size > settings().max_source_bytes:
             raise error(413, "source_too_large", "Ukuran kode melebihi batas yang diizinkan")
+        if not is_scannable(value):
+            raise error(422, "unclosed_source",
+                        "Kode memuat banyak string atau komentar yang tidak ditutup. Periksa kembali kode Solidity.")
         return value
 
 

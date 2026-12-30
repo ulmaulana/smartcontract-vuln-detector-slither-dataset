@@ -232,11 +232,12 @@ For PostgreSQL-backed tests, use a separate, migrated test database and set `APP
 
 | Component | Target | Key configuration |
 |---|---|---|
-| Frontend (Next.js) | Netlify (`netlify.toml`) | `INTERNAL_API_URL`, `APP_ORIGIN`, `COOKIE_SECURE=true`, `APP_ENV=production`, `API_SERVICE_TOKEN` |
+| Frontend (Next.js) | Netlify (`netlify.toml`) | `INTERNAL_API_URL`, `APP_ORIGIN`, `COOKIE_SECURE=true`, `APP_ENV=production`, `API_SERVICE_TOKEN`, `TRUSTED_CLIENT_IP_HEADER` |
 | API and worker | Python hosting | Access to PostgreSQL and ChromaDB, the same `API_SERVICE_TOKEN`, `DEEPSEEK_API_KEY` |
 | PostgreSQL and ChromaDB | Persistent storage | Must not depend on ephemeral filesystems |
 
 - `API_SERVICE_TOKEN` must be at least 32 characters and identical on the frontend and the API.
+- `TRUSTED_CLIENT_IP_HEADER` is required on the frontend in production. Use `x-nf-client-connection-ip` on Netlify. Elsewhere, name a header that your reverse proxy always overwrites. Without it, every API route returns 503, because login limits cannot tell visitors apart.
 - AI provider keys live only in the Python environment.
 - Use HTTPS between services whenever traffic leaves a private network.
 

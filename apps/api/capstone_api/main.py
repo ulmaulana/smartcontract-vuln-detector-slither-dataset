@@ -30,6 +30,37 @@ def payload_error(request: Request, code: str, message: str, status: int,
     return JSONResponse(data, status_code=status, headers=headers)
 
 
+def body_limit(path: str) -> int:
+    return 20 * 1024 * 1024 if path == "/v1/evaluations/import" else 7 * 1024 * 1024
+
+
+def body_too_large() -> HTTPException:
+    return error(413, "body_too_large", "Ukuran permintaan melebihi batas")
+
+
+class BodyLimit:
+    """Count the bytes received; chunked requests carry no Content-Length to check."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        limit = body_limit(scope["path"])
+        received = 0
+
+        async def counted():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > limit:
+                raise body_too_large()
+            return message
+
+        await self.app(scope, counted, send)
+
+
 def create_app() -> FastAPI:
     cfg = settings()
     app = FastAPI(
@@ -38,18 +69,19 @@ def create_app() -> FastAPI:
         redoc_url=None, openapi_url=None if cfg.app_env == "production" else "/openapi.json",
     )
 
+    app.add_middleware(BodyLimit)
+
     @app.middleware("http")
     async def request_context(request: Request, call_next):
         request.state.request_id = uuid4().hex
-        max_body = 20 * 1024 * 1024 if request.url.path == "/v1/evaluations/import" else 7 * 1024 * 1024
         try:
             length = int(request.headers.get("content-length", "0"))
         except ValueError:
             length = -1
         if length < 0:
             return payload_error(request, "invalid_request", "Ukuran permintaan tidak valid", 400)
-        if length > max_body:
-            return payload_error(request, "body_too_large", "Ukuran permintaan melebihi batas", 413)
+        if length > body_limit(request.url.path):
+            return await http_error(request, body_too_large())
         response = await call_next(request)
         response.headers["X-Request-ID"] = request.state.request_id
         response.headers["Cache-Control"] = "no-store"

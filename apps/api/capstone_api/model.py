@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 from .config import settings
+from .source_check import is_scannable
 
 LABELS = (
     "access_control", "arithmetic", "other", "reentrancy",
@@ -78,6 +79,8 @@ class Detector:
         # Reuse the export path, including source normalization, sparse float32 and column order.
         import pandas as pd
 
+        if not is_scannable(source):
+            raise ValueError("Source memuat terlalu banyak string atau komentar yang tidak ditutup")
         column = self.info.manifest["config"]["source_col"]
         frame = pd.DataFrame({column: [source]})
         features = self.pipeline._prediction_features(self.bundle, frame, None, None, [], [], None)

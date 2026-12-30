@@ -4,14 +4,14 @@ from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
-from capstone_api.auth import digest
+from capstone_api.auth import digest, rate_limit
 from capstone_api.config import settings
 from capstone_api.db import session
 from capstone_api.main import app
 from capstone_api.model import Detector
-from capstone_api.models import AuthSession, Job, Prediction, now
+from capstone_api.models import AuthSession, Job, LoginLimit, Prediction, now
 from capstone_api.worker import Worker
 
 from test_inference import SOURCE
@@ -21,6 +21,14 @@ pytestmark = pytest.mark.skipif(
     reason="Perlu PostgreSQL uji yang telah dimigrasi",
 )
 SERVICE = {"X-Service-Token": settings().api_service_token}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def fresh_limits():
+    # Every run shares the "testclient" address, so earlier runs would use up its quota.
+    with session() as db:
+        db.execute(delete(LoginLimit))
+        db.commit()
 
 
 @pytest.fixture(scope="module")
@@ -115,6 +123,85 @@ def test_remember_session_renews_but_plain_session_does_not():
             assert db.get(AuthSession, digest(plain["token"])).expires_at < now() + timedelta(days=2)
         assert client.post("/v1/auth/logout", headers=bearer(kept)).status_code == 204
         assert client.get("/v1/auth/me", headers=bearer(kept)).status_code == 401
+
+
+@pytest.fixture
+def proxied(monkeypatch):
+    """Requests arriving through the BFF, which reports the visitor's address."""
+    token = "service-token-for-local-tests-only"
+    monkeypatch.setattr(settings(), "api_service_token", token)
+
+    def headers(address=None):
+        return {"X-Service-Token": token, **({"X-Client-IP": address} if address else {})}
+    return headers
+
+
+def visitor():
+    return "test-" + uuid4().hex
+
+
+def registered(client, headers):
+    data = {"name": "Pengguna uji", "email": f"{uuid4().hex}@example.test", "password": "password-for-local-test"}
+    assert client.post("/v1/auth/register", json=data, headers=headers).status_code == 201
+    return {k: data[k] for k in ("email", "password")}
+
+
+def test_failed_logins_elsewhere_do_not_lock_the_owner_out(proxied):
+    with TestClient(app) as client:
+        owner, attacker = proxied(visitor()), proxied(visitor())
+        credentials = registered(client, owner)
+        wrong = {**credentials, "password": "wrong-password-guess"}
+        codes = [client.post("/v1/auth/login", json=wrong, headers=attacker).status_code for _ in range(13)]
+        assert codes == [401] * 12 + [429]
+        assert client.post("/v1/auth/login", json=credentials, headers=owner).status_code == 200
+
+
+def test_successful_login_clears_failed_attempts(proxied):
+    with TestClient(app) as client:
+        header = proxied(visitor())
+        credentials = registered(client, header)
+        for _ in range(14):
+            assert client.post("/v1/auth/login", json=credentials, headers=header).status_code == 200
+
+
+def test_guessing_one_account_from_many_addresses_is_limited(proxied):
+    with TestClient(app) as client:
+        credentials = registered(client, proxied(visitor()))
+        with session() as db:
+            for _ in range(100):
+                rate_limit(db, f"login-email:{credentials['email']}", 100, 600)
+        response = client.post("/v1/auth/login", json={**credentials, "password": "wrong-password-guess"},
+                               headers=proxied(visitor()))
+        assert response.status_code == 429
+
+
+def test_current_password_guesses_are_limited(proxied):
+    with TestClient(app) as client:
+        header = proxied(visitor())
+        credentials = registered(client, header)
+        login = client.post("/v1/auth/login", json=credentials, headers=header).json()
+        bearer = {**header, "Authorization": "Bearer " + login["token"]}
+        change = {"current_password": "wrong-password-guess", "new_password": "another-local-password"}
+        codes = [client.post("/v1/auth/change-password", json=change, headers=bearer).status_code for _ in range(6)]
+        assert codes == [422] * 5 + [429]
+
+
+def test_changing_the_password_clears_failed_guesses(proxied):
+    with TestClient(app) as client:
+        header = proxied(visitor())
+        credentials = registered(client, header)
+        login = client.post("/v1/auth/login", json=credentials, headers=header).json()
+        bearer = {**header, "Authorization": "Bearer " + login["token"]}
+        same = {"current_password": credentials["password"], "new_password": credentials["password"]}
+        for _ in range(7):
+            assert client.post("/v1/auth/change-password", json=same, headers=bearer).status_code == 204
+
+
+def test_production_does_not_count_the_proxy_as_one_visitor(proxied, monkeypatch):
+    monkeypatch.setattr(settings(), "app_env", "production")
+    with TestClient(app) as client:
+        for _ in range(21):
+            registered(client, proxied())
 
 
 def test_recovered_lease_rejects_stale_commit(worker):

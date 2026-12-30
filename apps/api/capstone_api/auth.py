@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
+import logging
 import secrets
 import time
 from typing import Annotated
@@ -8,7 +9,7 @@ from typing import Annotated
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from fastapi import APIRouter, Depends, Header, Request, Response
-from sqlalchemy import case, select, update
+from sqlalchemy import case, delete, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -19,6 +20,7 @@ from .errors import error
 from .models import AuthSession, LoginLimit, User, now
 from .schemas import ChangePassword, Login, LoginResponse, Profile, Register, UserResponse
 
+log = logging.getLogger("capstone.auth")
 router = APIRouter(prefix="/auth", tags=["akun"])
 db_dep = Annotated[Session, Depends(db_dependency)]
 hasher = PasswordHasher()
@@ -103,16 +105,25 @@ def rate_limit(db: Session, key: str, limit: int, seconds: int) -> None:
                     {"Retry-After": str(remaining)})
 
 
-def address(request: Request) -> str:
+def clear_limits(db: Session, *keys: str) -> None:
+    db.execute(delete(LoginLimit).where(LoginLimit.key.in_([digest(key) for key in keys])))
+
+
+def address(request: Request) -> str | None:
     forwarded = request.headers.get("x-client-ip", "")
     if settings().api_service_token and forwarded:
         return forwarded[:128]
+    if settings().app_env == "production":
+        # The peer is the BFF here, so its address would put every visitor in one bucket.
+        log.warning("X-Client-IP tidak tersedia; batas per alamat dilewati")
+        return None
     return request.client.host if request.client else "unknown"
 
 
 @router.post("/register", status_code=201, response_model=UserResponse)
 def register(body: Register, request: Request, db: db_dep):
-    rate_limit(db, f"register:{address(request)}", 20, 900)
+    if visitor := address(request):
+        rate_limit(db, f"register:{visitor}", 20, 900)
     user = User(email=body.email, name=body.name, password_hash=hasher.hash(body.password))
     db.add(user)
     try:
@@ -125,14 +136,20 @@ def register(body: Register, request: Request, db: db_dep):
 
 @router.post("/login", response_model=LoginResponse)
 def login(body: Login, request: Request, db: db_dep):
-    rate_limit(db, f"login-ip:{address(request)}", 60, 900)
-    rate_limit(db, f"login-email:{body.email}", 12, 600)
+    visitor = address(request)
+    if visitor:
+        rate_limit(db, f"login-ip:{visitor}", 60, 900)
+    # The strict limit is per visitor so that guessing elsewhere cannot lock the owner out.
+    attempts = (f"login-visitor:{body.email}:{visitor}", f"login-email:{body.email}")
+    rate_limit(db, attempts[0], 12, 600)
+    rate_limit(db, attempts[1], 100, 600)
     user = db.scalar(select(User).where(User.email == body.email).with_for_update())
     verified = verify(user.password_hash if user else dummy_hash, body.password)
     if not user or not verified:
         raise error(401, "invalid_credentials", "Email atau password salah")
     if hasher.check_needs_rehash(user.password_hash):
         user.password_hash = hasher.hash(body.password)
+    clear_limits(db, *attempts)
     token = secrets.token_urlsafe(32)
     config = settings()
     ttl = config.remember_session_ttl_seconds if body.remember else config.session_ttl_seconds
@@ -174,6 +191,8 @@ def update_profile(body: Profile, auth: active_dep, db: db_dep):
 
 @router.post("/change-password", status_code=204)
 def change_password(body: ChangePassword, auth: active_dep, db: db_dep):
+    attempts = f"change-password:{auth.user.id}"
+    rate_limit(db, attempts, 5, 900)
     user = db.scalar(
         select(User).where(User.id == auth.user.id).with_for_update()
         .execution_options(populate_existing=True)
@@ -181,6 +200,7 @@ def change_password(body: ChangePassword, auth: active_dep, db: db_dep):
     if not verify(user.password_hash, body.current_password):
         raise error(422, "password_incorrect", "Password saat ini salah")
     user.password_hash = hasher.hash(body.new_password)
+    clear_limits(db, attempts)
     db.execute(update(AuthSession).where(
         AuthSession.user_id == user.id, AuthSession.token_digest != auth.token_digest,
         AuthSession.revoked_at.is_(None),

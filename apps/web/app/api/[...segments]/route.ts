@@ -82,6 +82,11 @@ async function proxy(request: NextRequest, context: Context) {
   const session = request.cookies.get(SESSION_COOKIE)?.value
   if (session) headers.set('Authorization', 'Bearer ' + session)
   const ipHeader = process.env.TRUSTED_CLIENT_IP_HEADER
+  if (!ipHeader && process.env.APP_ENV === 'production') {
+    // Tanpa alamat pengunjung, batas percobaan login per alamat tidak bisa diterapkan.
+    console.error('TRUSTED_CLIENT_IP_HEADER wajib diisi pada production (Netlify: x-nf-client-connection-ip)')
+    return failure(503, 'service_misconfigured', 'Layanan belum dikonfigurasi dengan lengkap')
+  }
   const address = ipHeader ? request.headers.get(ipHeader)?.split(',')[0]?.trim() : undefined
   if (address && isIP(address)) headers.set('X-Client-IP', address)
   const key = request.headers.get('idempotency-key')
